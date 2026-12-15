@@ -1687,19 +1687,23 @@ Decoder_RawStream::Decoder_RawStream_CC::Decoder_RawStream_CC(
       throw std::runtime_error("Failed to initialize parser");
     }
   }
-  int ret = 0;
-  ret = reset_dec_ctx();
-  if (ret != 0) {
-    throw std::runtime_error("Failed to init decoder context");
+  try {
+    const int ret = reset_dec_ctx();
+    if (ret != 0) {
+      throw std::runtime_error("Failed to init decoder context");
+    }
+    frame_ = av_frame_alloc();
+    if (!frame_) {
+      throw std::runtime_error("Failed to allocate AVFrame");
+    }
+    av_init_packet(&pkt_);
+    pkt_.data = nullptr;
+    pkt_.size = 0;
+    SPDLOG_INFO("Decoder initialized successfully");
+  } catch (...) {
+    release();
+    throw;
   }
-  frame_ = av_frame_alloc();
-  if (!frame_) {
-    throw std::runtime_error("Failed to allocate AVFrame");
-  }
-  av_init_packet(&pkt_);
-  pkt_.data = nullptr;
-  pkt_.size = 0;
-  SPDLOG_INFO("Decoder initialized successfully");
 }
 
 int Decoder_RawStream::Decoder_RawStream_CC::reset_dec_ctx() {
