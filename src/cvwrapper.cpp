@@ -2484,7 +2484,12 @@ BMImage::BMImage_CC::BMImage_CC(Handle &handle, int h, int w,
                                 bm_image_data_format_ext dtype)
     : img_({}), need_to_free_(false) {
   create(handle, h, w, format, dtype);
-  allocate();
+  try {
+    allocate();
+  } catch (...) {
+    destroy();
+    throw;
+  }
 }
 
 BMImage::BMImage_CC::BMImage_CC(Handle &handle, int h, int w,
