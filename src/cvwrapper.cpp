@@ -1625,6 +1625,8 @@ private:
   // AVPixelFormat pix_fmt_ = AV_PIX_FMT_NONE;
   int video_stream_index_ = -1;
   std::string decoder_name_{""};
+  bool software_mpeg4_ = false;
+  bool software_draining_ = false;
 
   AVFrame *frame_ = nullptr;
   AVPacket pkt_ = {};
@@ -1646,6 +1648,9 @@ private:
   int flush_decoder();
   bool get_one_frame(uint8_t *data, int data_size, bool continueFrame);
   int fbc_to_bm_image(Handle &handle, AVFrame &in, bm_image &out);
+  int read_mpeg4_packet(uint8_t *data, int data_size, BMImage &image,
+                        bool continue_frame, bool flush);
+  int copy_mpeg4_frame(BMImage &image);
 };
 
 Decoder_RawStream::Decoder_RawStream_CC::Decoder_RawStream_CC(
@@ -1663,6 +1668,9 @@ Decoder_RawStream::Decoder_RawStream_CC::Decoder_RawStream_CC(
              decformt == "HEVC" || decformt == "HEVC_bm" ||
              decformt == "hevc_bm") {
     decoder_name_ = "hevc_bm";
+  } else if (decformt == "mpeg4") {
+    decoder_name_ = "mpeg4";
+    software_mpeg4_ = true;
   } else {
     SPDLOG_ERROR("Unsupported decoder format: {}", decformt);
     throw std::runtime_error("Unsupported decoder format");
@@ -1672,10 +1680,12 @@ Decoder_RawStream::Decoder_RawStream_CC::Decoder_RawStream_CC(
     SPDLOG_ERROR("Failed to find decoder: {}", decoder_name_);
     throw std::runtime_error("Failed to find decoder");
   }
-  parser_ = av_parser_init(dec_->id);
-  if (!parser_) {
-    SPDLOG_ERROR("Failed to initialize parser for decoder: {}", decoder_name_);
-    throw std::runtime_error("Failed to initialize parser");
+  if (!software_mpeg4_) {
+    parser_ = av_parser_init(dec_->id);
+    if (!parser_) {
+      SPDLOG_ERROR("Failed to initialize parser for decoder: {}", decoder_name_);
+      throw std::runtime_error("Failed to initialize parser");
+    }
   }
   int ret = 0;
   ret = reset_dec_ctx();
@@ -1708,15 +1718,20 @@ int Decoder_RawStream::Decoder_RawStream_CC::reset_dec_ctx() {
     throw std::runtime_error("Failed to allocate codec context");
   }
   AVDictionary *opts = nullptr;
-  av_dict_set(&opts, "refcounted_frames", "1", 0);
-  av_dict_set_int(&opts, "zero_copy", 1, 0);
-  av_dict_set_int(&opts, "sophon_idx", this->tpu_id_, 0);
-  // av_dict_set_int(&opts, "output_format", 101, 18);
-  av_dict_set_int(&opts, "output_format", 101, 0);
-  // av_dict_set_int(&opts, "output_format", 0, 0);
-  av_dict_set_int(&opts, "cbcr_interleave", 1, 0);
-  av_dict_set_int(&opts, "extra_frame_buffer_num", 1, 0);
-  av_dict_set_int(&opts, "decode_order", decode_order_, 0);
+  if (software_mpeg4_) {
+    dec_ctx_->thread_count = 1;
+    software_draining_ = false;
+  } else {
+    av_dict_set(&opts, "refcounted_frames", "1", 0);
+    av_dict_set_int(&opts, "zero_copy", 1, 0);
+    av_dict_set_int(&opts, "sophon_idx", this->tpu_id_, 0);
+    // av_dict_set_int(&opts, "output_format", 101, 18);
+    av_dict_set_int(&opts, "output_format", 101, 0);
+    // av_dict_set_int(&opts, "output_format", 0, 0);
+    av_dict_set_int(&opts, "cbcr_interleave", 1, 0);
+    av_dict_set_int(&opts, "extra_frame_buffer_num", 1, 0);
+    av_dict_set_int(&opts, "decode_order", decode_order_, 0);
+  }
   ret = avcodec_open2(dec_ctx_, dec_, &opts);
   av_dict_free(&opts);
   if (ret < 0) {
@@ -1977,6 +1992,9 @@ bool Decoder_RawStream::Decoder_RawStream_CC::get_one_frame(
 int Decoder_RawStream::Decoder_RawStream_CC::read_(uint8_t *data, int data_size,
                                                    bm_image &image,
                                                    bool continueFrame) {
+  if (software_mpeg4_) {
+    return AVERROR(ENOSYS); // MPEG-4 mode consumes one demuxed packet per call.
+  }
   bool is_got_frame = get_one_frame(data, data_size, continueFrame);
   if (!is_got_frame) {
     SPDLOG_ERROR("Failed to get one frame");
@@ -1993,6 +2011,9 @@ int Decoder_RawStream::Decoder_RawStream_CC::read_(uint8_t *data, int data_size,
 int Decoder_RawStream::Decoder_RawStream_CC::read(uint8_t *data, int data_size,
                                                   sail::BMImage &image,
                                                   bool continueFrame) {
+  if (software_mpeg4_) {
+    return AVERROR(ENOSYS); // MPEG-4 mode consumes one demuxed packet per call.
+  }
   bool is_got_frame = get_one_frame(data, data_size, continueFrame);
   if (!is_got_frame) {
     SPDLOG_ERROR("Failed to get one frame");
@@ -2015,6 +2036,9 @@ int Decoder_RawStream::Decoder_RawStream_CC::read(uint8_t *data, int data_size,
 int Decoder_RawStream::Decoder_RawStream_CC::read_single_frame(
     uint8_t *data, int data_size, BMImage &image, bool continueFrame,
     bool need_flush) {
+  if (software_mpeg4_) {
+    return read_mpeg4_packet(data, data_size, image, continueFrame, need_flush);
+  }
   int ret = 0;
   if (!continueFrame) {
     if (parser_) {
@@ -2103,6 +2127,118 @@ int Decoder_RawStream::Decoder_RawStream_CC::read_single_frame(
     return ret;
   }
   return ret;
+}
+
+
+int Decoder_RawStream::Decoder_RawStream_CC::copy_mpeg4_frame(BMImage &image) {
+  const AVFrame &src = *frame_;
+  if (src.width <= 0 || src.height <= 0 ||
+      (src.format != AV_PIX_FMT_YUV420P && src.format != AV_PIX_FMT_YUVJ420P)) {
+    return AVERROR(EINVAL);
+  }
+  BMImage candidate(handle_, src.height, src.width, FORMAT_YUV420P,
+                    DATA_TYPE_EXT_1N_BYTE);
+  unsigned int chip_id = 0;
+  if (bm_get_chipid(handle_.data(), &chip_id) != BM_SUCCESS) {
+    return AVERROR(EIO);
+  }
+  if (!bm_image_is_attached(candidate.data()) &&
+      bm_image_alloc_dev_mem_heap_mask(candidate.data(),
+                                       chip_id == 0x1686A200 ? 2 : 6) != BM_SUCCESS) {
+    return AVERROR(ENOMEM);
+  }
+
+  int strides[4] = {};
+  int byte_sizes[4] = {};
+  bm_image_get_stride(candidate.data(), strides);
+  bm_image_get_byte_size(candidate.data(), byte_sizes);
+  const int widths[3] = {src.width, (src.width + 1) / 2, (src.width + 1) / 2};
+  const int heights[3] = {src.height, (src.height + 1) / 2, (src.height + 1) / 2};
+  std::vector<uint8_t> buffers[3];
+  void *planes[4] = {};
+  for (int p = 0; p < 3; ++p) {
+    const int src_stride = src.linesize[p];
+    if (!src.data[p] ||
+        (src_stride < widths[p] && src_stride > -widths[p]) ||
+        strides[p] < widths[p] || byte_sizes[p] <= 0 ||
+        static_cast<int64_t>(strides[p]) * heights[p] > byte_sizes[p]) {
+      return AVERROR(EINVAL);
+    }
+    buffers[p].resize(byte_sizes[p]);
+    planes[p] = buffers[p].data();
+    for (int row = 0; row < heights[p]; ++row) {
+      memcpy(buffers[p].data() + static_cast<int64_t>(row) * strides[p],
+             src.data[p] + static_cast<int64_t>(row) * src_stride,
+             widths[p]);
+    }
+  }
+  if (bm_image_copy_host_to_device(candidate.data(), planes) != BM_SUCCESS) {
+    return AVERROR(EIO);
+  }
+  image = std::move(candidate);
+  return 0;
+}
+
+int Decoder_RawStream::Decoder_RawStream_CC::read_mpeg4_packet(
+    uint8_t *data, int data_size, BMImage &image, bool continue_frame, bool flush) {
+  if (!frame_ || !dec_ctx_) {
+    return AVERROR(EINVAL);
+  }
+  if (!continue_frame) {
+    const int ret = reset_dec_ctx();
+    if (ret < 0) {
+      return ret;
+    }
+  }
+  if (!flush && (data_size < 0 || software_draining_)) {
+    return AVERROR(EINVAL);
+  }
+  if (!flush && (!data || data_size == 0)) {
+    return 1;
+  }
+
+  AVPacket input = {};
+  if (!flush) {
+    const int ret = av_new_packet(&input, data_size);
+    if (ret < 0) {
+      return ret;
+    }
+    memcpy(input.data, data, data_size);
+  }
+
+  av_frame_unref(frame_);
+  bool received_frame = false;
+  if (!flush || !software_draining_) {
+    AVPacket *packet = flush ? nullptr : &input;
+    int sent = avcodec_send_packet(dec_ctx_, packet);
+    if (sent == AVERROR(EAGAIN)) {
+      const int received = avcodec_receive_frame(dec_ctx_, frame_);
+      if (received != 0) {
+        av_packet_unref(&input);
+        return received == AVERROR_EOF ? 2 : received;
+      }
+      received_frame = true;
+      sent = avcodec_send_packet(dec_ctx_, packet);
+    }
+    av_packet_unref(&input);
+    if (sent < 0) {
+      return sent == AVERROR_EOF ? 2 : sent;
+    }
+    software_draining_ = flush;
+  }
+  if (!received_frame) {
+    const int ret = avcodec_receive_frame(dec_ctx_, frame_);
+    if (ret == AVERROR(EAGAIN)) {
+      return 1;
+    }
+    if (ret == AVERROR_EOF) {
+      return 2;
+    }
+    if (ret < 0) {
+      return ret;
+    }
+  }
+  return copy_mpeg4_frame(image);
 }
 
 #ifdef PYTHON
