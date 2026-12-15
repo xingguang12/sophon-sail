@@ -2113,6 +2113,7 @@ int Decoder_RawStream::Decoder_RawStream_CC::read(pybind11::bytes data_bytes,
   pybind11::buffer_info info = buf.request();
   uint8_t *data = static_cast<uint8_t *>(info.ptr);
   int data_size = info.size * info.itemsize;
+  pybind11::gil_scoped_release release;
   return read(data, data_size, image, continueFrame);
 }
 
@@ -2133,6 +2134,7 @@ int Decoder_RawStream::Decoder_RawStream_CC::read_single_frame(
   pybind11::buffer_info info = buf.request();
   uint8_t *data = static_cast<uint8_t *>(info.ptr);
   int data_size = info.size * info.itemsize;
+  pybind11::gil_scoped_release release;
   return read_single_frame(data, data_size, image, continueFrame, need_flush);
 }
 #endif // PYTHON

@@ -73,6 +73,7 @@ public:
                         bool continueFrame = false, bool need_flush = false);
 
 #ifdef PYTHON
+  // Decode calls can run without the GIL. Serialize operations on the same decoder.
   /**
    * @brief Read a frame from the raw stream.
    * @param data_bytes  The raw stream data.
